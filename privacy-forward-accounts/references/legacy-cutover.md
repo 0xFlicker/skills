@@ -1,0 +1,9 @@
+# Remove legacy email storage
+
+Use this procedure when replacing existing plaintext email storage. Confirm the storage engine, application writers, recovery window, and production change approval before planning the cutover.
+
+1. Inventory direct columns, verified claims, imported rows, email-derived display names, caches, exports, provider payloads, and logging paths. Record which systems and backup generations may retain the old values, who can access them, and when they expire. Configure log and telemetry scrubbing before exercising the migration.
+2. Rehearse on a disposable copy with known accounts, legacy-only records, duplicates, and deleted users. Derive digests with the production code path and a test key. Verify coverage and match outcomes from aggregate counts and synthetic fixtures. Distinguish authoritative claims from legacy lookup-only matches.
+3. Use a rollout that prevents every old writer from reintroducing plaintext. If old and new versions cannot safely coexist, plan a stopped-writer maintenance window. Time the rehearsal, including any database-specific table rewrite and replica catch-up, before promising a window.
+4. Verify backfill coverage before retiring old columns and consumers. Exercise sign-in, lookup, and deletion against the candidate with approved test accounts. Remove email-derived public fields. Evaluate old table pages, replicas, transaction logs, snapshots, and exports separately because a schema drop addresses live queries only.
+5. Document how a restore recovers the matching key and compatible application version. Restore into a restricted environment, rerun the migration if it predates cutover, and reapply deletions from a minimal record that survives independently of the restored snapshot. Rehearse a recent acknowledged deletion against an older backup. Verify that recovery reinstates credential revocations and pending cleanup before reopening access. Track remaining plaintext copies through expiry.

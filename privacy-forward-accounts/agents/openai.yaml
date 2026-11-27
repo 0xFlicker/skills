@@ -1,0 +1,4 @@
+interface:
+  display_name: "Privacy-Forward Accounts"
+  short_description: "Design email-free storage and account deletion"
+  default_prompt: "Use $privacy-forward-accounts to design account lookup and deletion without storing email addresses."
