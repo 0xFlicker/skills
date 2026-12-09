@@ -1,0 +1,34 @@
+---
+name: aws-serverless
+description: Design, harden, migrate, and operate scale-to-zero AWS serverless web applications (CloudFront, Lambda Web Adapter, Aurora PostgreSQL Serverless v2 with 0 ACU auto-pause, S3 public read projections, SQS/Fargate async jobs, and OIDC CI/CD). Use for new scale-to-zero architectures, eliminating unwanted Aurora wakeups, cutting over from a VPS, or retiring legacy infrastructure.
+---
+
+# AWS Scale-to-Zero Serverless
+
+Define what must scale to zero when idle (`0` HTTP microVMs, `0` worker tasks, `0.0 ACU` database) and what remains always-on at near-zero fixed cost (CloudFront, S3, DynamoDB, SQS, SSM). Treat every idle background query, open connection pool, or uncached anonymous route as a continuous billing leak.
+
+## Compute, networking, and secret boundaries
+
+- **Separate compute by runtime shape.** Serve HTTP and SSR from ARM64 (`linux/arm64`) Lambda container images using Lambda Web Adapter (`RESPONSE_STREAM` + CloudFront OAC for streaming web responses). Isolate public HTTP gateway Lambdas from SQS batch workers via separate functions, IAM roles, and `AWS_LWA_PASS_THROUGH_PATH` so external requests can never invoke internal SQS endpoints. Run workloads that exceed Lambda's 15-minute ceiling, or need private-VPC database access for migrations, restores, or bulk backfills, as one-shot ARM64 ECS Fargate tasks.
+- **Avoid fixed-hourly VPC traps.** Attach free S3 and DynamoDB Gateway VPC Endpoints to private subnets. Skip RDS Proxy if you need Aurora `0 ACU` auto-pause, because pooled connections keep the cluster awake. If private subnets need light outbound internet, avoid fixed-cost NAT Gateways in favor of VPC endpoints or a minimal `t4g.nano` NAT instance ASG.
+- **Authenticate the edge-to-origin hop.** Pair CloudFront Lambda OAC with a constant-time shared origin secret (`X-Edge-Secret`) that supports dual-secret rotation so direct Function URL calls fail closed. Move WebSockets to API Gateway WebSocket API + DynamoDB connection state, minting short-lived stateless HMAC tickets on HTTP with zero database queries.
+- **Load runtime config atomically without static cloud keys.** Pack application secrets into chunked SSM Parameter Store Standard `SecureString` parameters under `/app/<env>/generations/<id>/chunk-N` behind an `active-generation` pointer, reading chunks in batches of 10 and failing closed if any chunk is missing. Strip any static `AWS_*` keys from loaded config so the Lambda or Fargate IAM execution role stays authoritative.
+
+## Keep Aurora paused at 0 ACU
+
+- Configure Aurora PostgreSQL Serverless v2 with `MinCapacity = 0`, an explicit `SecondsUntilAutoPause`, and short server-side idle timeouts (`idle_session_timeout`, `idle_in_transaction_session_timeout`). In Lambda runtimes, skip boot-time migrations and `setInterval` loops, bound connection pools tightly (`max = 2`, short idle timeout), and align server idle timeouts with CloudFront and Lambda limits. [Aurora Serverless v2 auto-pause](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2-auto-pause.html)
+- **Make anonymous traffic zero-DB by default.** Bypass the database entirely for health checks, public config, CORS preflight, stateless auth/WS ticket routes, unmatched 404 scanner probes, and strictly credential-gated routes carrying neither an auth header nor a refresh cookie. Serve all public discovery, profile, media-metadata, share-link, and completed immutable entity reads from S3 read projections with deferred DB wake. See [S3 public read projections](references/s3-read-projections.md).
+- **Design for graceful cold wakes.** Wrap DB-backed routes in a single-flight wake coordinator with a bounded wake budget under the origin timeout and a short warm-reuse window. Translate transient resume errors into structured `503` responses (`code: "database_waking"`, `retryable: true`, `Retry-After`) instead of `500`, auto-retry safe `GET`/`HEAD` requests on the client, remove idle polling loops, and cap SSR fetches on cold misses so pages hand off cleanly to a non-reflowing client wake state.
+- **Instrument every wake.** Emit a structured, PII-free `[db-wake]` JSON log on every real DB wake, deferred cache miss, warm keep-alive, and wake timeout — recording trigger, DB state, parameterized route, sorted query-parameter *names* (never values), auth presence, and user-agent class (`ssr`, `bot`, `browser`). Tag every internal SSR `fetch` (including OG/image routes) with a dedicated `User-Agent`. See [Aurora scale-to-zero checklist](references/aurora-scale-to-zero.md).
+
+## CI/CD, cutover, and legacy teardown
+
+- **Promote immutable digests in strict order.** Build `linux/arm64` images once and reference them by digest (`sha-*`, `prod-sha-*`). Before updating live Lambdas: (1) upload hashed static web assets (`/_next/static/*`) additively (**never `--delete`**) so in-flight pages keep loading previous chunks; (2) run pre-cutover schema migrations and `CONCURRENTLY` index verification in a one-shot in-VPC Fargate task pinned to the incoming API digest; (3) update async bus, compute, and edge stacks in dependency order.
+- **Harden GitHub Actions OIDC and polling.** Scope AWS OIDC trust policies to immutable `sub` claims (`repo:<org>/<repo>:environment:<env>` or `ref:refs/heads/main`) rather than unsupported custom claims. When dispatching cross-repo workflows via API, tolerate initial `null` or `404` responses while GitHub materializes the run attempt.
+- **Cut over and retire legacy infrastructure cleanly.** Keep legacy URL/bucket compatibility env vars when migrating object storage so historical DB rows resolve from AWS without rewriting history. Before deleting legacy hosts, buckets, or IaC roots, audit live DNS, disable scheduled SSH/cleanup workflows, detach live DNS from retired state instead of destroying it, empty versioned buckets completely, delete post-delete automatic recovery images, and leave fail-closed HCL tombstones. See [VPS cutover and teardown](references/vps-cutover-and-teardown.md).
+
+## Verify before release
+
+- **Zero-DB proof:** Run route tests against a throwing DB proxy (`throwingDbProxy`) asserting S3 projection hits execute zero queries across discovery, profiles, completed views, share links, and cached negative 404s.
+- **Concurrency and revocation proof:** Exercise overlapping cache-miss writes, concurrent map merges, negative-cache revalidation, and hide/delete purges under the per-entity advisory lock; assert failed `DeleteObject` purges propagate and enqueue durable retry jobs.
+- **Live idle proof:** After deploying and warming projections via an in-VPC Fargate backfill task, verify CloudWatch `ServerlessDatabaseCapacity` reaches `0.0` during idle windows and query `[db-wake]` logs to confirm zero unexplained anonymous, SSR, or crawler wakes remain.

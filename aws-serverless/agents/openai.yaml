@@ -1,0 +1,4 @@
+interface:
+  display_name: "AWS Scale-to-Zero Serverless"
+  short_description: "Build and operate 0-ACU AWS serverless web apps"
+  default_prompt: "Use $aws-serverless to design, audit, or migrate an AWS scale-to-zero serverless web architecture."
