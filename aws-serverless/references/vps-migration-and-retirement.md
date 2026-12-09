@@ -1,25 +1,26 @@
 # VPS Migration and Legacy Infrastructure Retirement
 
-Execute migrations from persistent VPS instances in reversible, checksum-verified stages, and run legacy teardown as a separate audited operation so live DNS, assets, and CI pipelines are never disrupted.
+Seed and verify the target before switching live writers. When the same workload uses both stores, establish both source write fences in one maintenance window and hold application writes until both targets pass verification. After the first target-only write, recover on the target or reconcile target changes before reversing traffic. Run legacy teardown as a separate audited operation.
 
 ## 1. Zero-rewrite object storage cutover
 
-1. Inventory legacy public and private buckets, recording object counts, byte totals, versioning status, delete markers, and CORS policies.
-2. Copy objects into target S3 buckets with hash and byte-length verification while preserving logical object keys.
-3. Configure runtime compatibility mapping from legacy public base URLs and legacy private bucket names to the new CDN and S3 buckets so historical database rows keep resolving cleanly without rewriting historical records.
-4. Keep compatibility mapping enabled after cutover, and verify that live rendered pages and sampled media requests serve `200` from the new CDN/S3 with **zero** live requests hitting legacy object storage before deleting legacy buckets.
+1. Inventory the source buckets, migration-owned destination prefixes, required versions, delete markers, and CORS policies. Seed S3 while the source is live, preserving logical keys and verifying hashes and byte lengths.
+2. Before switching reads or accepting application writes at the destination, block source mutations from every path, including workers, direct uploads, and outstanding signed URLs. Drain in-flight writes and prevent multipart completions. Keep the source fenced through cutover.
+3. Build a final manifest from the fenced source. Copy late additions and overwrites, and reconcile deletions within the migration-owned keys so deleted objects stay absent. Verify destination key membership, hashes, lengths, and required version history against that manifest before proceeding.
+4. Configure writers to use S3 and map historical public URLs and private bucket names to the new CDN and buckets. Verify rendered pages and sampled media through the new endpoints. Resume writes at the agreed cutover and confirm that live consumers have stopped accessing legacy storage before teardown.
 
 ## 2. Stopped-writer database cutover into a private VPC
 
 1. Sync application secrets from legacy secret storage into versioned AWS secret storage and verify readback.
-2. Enable edge maintenance mode (`503` at the CDN) and drain active writers; confirm zero active non-idle writers and zero ongoing mutations on the source database before taking a consistent snapshot/dump.
-3. Pair the dump with a checksum and byte-length manifest and stage it temporarily in encrypted private S3.
-4. Run an ephemeral in-VPC restore task that verifies manifest integrity, fails closed if target tables already contain rows (unless explicitly overridden for rehearsal), restores the database, applies pending schema migrations and online indexes, verifies per-table row-count parity, and deletes temporary dump objects.
-5. Validate the new stack end to end on a candidate hostname, switch production DNS to CloudFront, lift maintenance mode, and run an in-VPC projection backfill task.
+2. Enable edge maintenance mode and establish a source write fence. Enforce read-only access for every application writer, or stop all write paths, including workers, schedules, and direct clients, and prevent them from restarting against the source. Drain existing write transactions and verify the fence before taking the dump. Preserve pending and unacknowledged queue deliveries for the target workers. Record the last processed schedule occurrence so jobs due during the pause can be reconciled on resume.
+3. Capture per-table counts from the same fenced source state as the dump. Stage the dump temporarily in encrypted private S3 with its checksum and byte length.
+4. From an ephemeral in-VPC task, verify dump integrity, require an empty target (unless explicitly overridden for rehearsal), and restore it. Compare target counts with the source manifest **before** applying migrations. Stop on a mismatch.
+5. Apply pending schema migrations and online indexes. Verify their expected row transformations and schema invariants separately, then remove the temporary dump as planned.
+6. Validate the candidate stack and point every writer at the restored database. Switch production DNS to CloudFront, resume writers on the target, lift maintenance mode, and run the in-VPC projection backfill. Keep source writes fenced throughout.
 
 ## 3. Audited teardown and IaC retirement
 
-Perform a read-only audit before deleting any legacy resource:
+Build a read-only teardown inventory keyed by provider, account, and resource ID. Identify each resource’s owner and remaining consumers. Limit destructive operations to IDs verified as exclusive to the retiring workload. Keep shared resources and resources with unknown ownership out of the deletion set.
 
 1. **Audit live DNS, traffic, and automation first.**
    - Resolve apex, `www`, identity/email authentication records (such as SPF/DKIM/custom auth subdomains), and legacy subdomains to verify production traffic no longer points at VPS IPs.
@@ -27,14 +28,13 @@ Perform a read-only audit before deleting any legacy resource:
    - Check whether staging and production share a single managed database cluster before deciding between partial and full teardown.
 2. **Protect live shared resources in legacy IaC state.**
    - Inspect retired IaC state before making changes. If a legacy IaC root still tracks live shared resources (such as DNS records updated out-of-band to point at CloudFront or authentication provider records), **never** run a blind destroy against that root — detach live resources from the retired state without destroying them, or transfer ownership first.
-3. **Empty and cancel legacy object storage completely.**
-   - Use an ephemeral in-memory access key scoped strictly to target buckets (never written to disk or logged) and revoke it in a cleanup handler.
-   - For every bucket: abort incomplete multipart uploads, delete all object versions and delete markers in bounded concurrent batches with retries, verify the bucket is empty, and delete the bucket.
-   - Revoke all permanent access keys and cancel any flat-fee object-storage subscription add-on once all buckets are gone.
-4. **Delete compute, firewalls, databases, and hidden recovery snapshots.**
-   - Delete VPS instances, dedicated firewalls (leaving unrelated account resources untouched), and managed databases.
-   - **Inspect private disk images and snapshots *after* deleting VPS instances:** several hosting providers automatically create retained recovery images when an instance is deleted. List private images after deletion and remove those automatic snapshots explicitly.
-   - Re-verify zero remaining billable instances, databases, buckets, access keys, volumes, load balancers, and private images.
+3. **Retire the inventoried buckets and keys.**
+   - Use an ephemeral in-memory access key scoped to the listed source buckets and revoke it in a cleanup handler.
+   - For each listed bucket, abort incomplete multipart uploads, delete its versions and delete markers in bounded batches with retries, verify it is empty, and delete it.
+   - Revoke permanent keys by their inventoried IDs after their last consumer retires. Cancel an account-level storage add-on only after checking that all workloads using the subscription have retired.
+4. **Retire the inventoried compute, network, and database resources.**
+   - Delete the listed VPS instances, dedicated firewalls, and managed databases. After instance deletion, identify provider-created recovery snapshots by their source instance IDs and include only confirmed matches in cleanup.
+   - Reconcile the final inventory against provider resources and billing. Verify that charges for the retired resources have ended.
 5. **Handle retired legacy domains cleanly.**
    - Delete dead subdomain DNS records pointing to destroyed VPS IPs.
    - If keeping a retired apex domain reachable, attach a minimal viewer-request edge function returning `HTTP 301` on an existing CDN distribution with a valid TLS certificate for a zero-idle-cost HTTPS redirect.

@@ -10,7 +10,7 @@ An auto-pausing serverless database only scales to zero capacity when **zero** a
   - Never run schema migrations on cold boot; execute migrations in a pre-cutover one-shot task.
   - Disable periodic background timers and in-process schedulers.
   - Bound database connection pools tightly (small max connections and short idle expiry) and align HTTP server idle timeouts with CDN and function origin limits.
-- Avoid periodic database-polling recovery crons. When a primary queue dispatch fails after retries, stage transient wakeup envelopes in private object storage so scheduled recovery checks storage first and performs zero database queries during normal idle operation.
+- When a mutation creates follow-up work, commit its unique command ID, the state change, and the outbox events together. Give delivery a durable trigger that survives the caller exiting immediately after commit. For a queue command, acknowledge the input only after the broker accepts its outgoing events. On redelivery, use the recorded command ID to resume dispatch without repeating the mutation. For HTTP-initiated work, a durable workflow started before the mutation can own this retry. Give each event a stable ID so consumers can deduplicate a publish that succeeded before its acknowledgement was recorded. Verify that delivery and recovery permit database auto-pause during idle periods. [Transactional outbox](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html)
 
 ## 2. Three-tier route classification
 
@@ -30,7 +30,7 @@ Classify every HTTP endpoint into one of three database-wake tiers in request mi
 ## 3. Cold-start coordination and client UX
 
 - Coalesce concurrent cold-start probes behind a single-flight coordinator with a bounded wake timeout safely shorter than CDN/function origin limits and a short warm-reuse window so traffic bursts do not queue behind repeated readiness checks.
-- Catch transient resume and connection errors both before and during handler execution and translate them into structured HTTP `503` responses (machine-readable waking code, `retryable: true`, and `Retry-After`) instead of `500`.
+- Return a waking `503` with `retryable: true` and `Retry-After` for safe reads, mutations known to have failed before any side effects, or writes whose durable idempotency key covers all side effects. Reuse the same key on replay. If the connection drops during commit and the write lacks that protection, report the outcome as unknown and reconcile it before resubmitting.
 - Auto-retry safe idempotent reads (`GET`/`HEAD`) on the client when receiving a waking `503`, and render a stable, non-reflowing cold-start state instead of an error screen.
 - Remove idle client polling intervals across both public and admin views.
 - Cap SSR data fetches on potentially uncached public pages with a short timeout so an empty cache plus sleeping database hands off cleanly to client-side cold-start hydration rather than hitting the CDN origin timeout.
